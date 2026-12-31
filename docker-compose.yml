@@ -1,0 +1,16 @@
+services:
+  fluxer-mc-wl:
+    build: .
+    container_name: fluxer-mc-wl
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+    # Подключи общую сеть с контейнером Minecraft, чтобы RCON не торчал наружу
+    # networks:
+    #   - minecraft_net
+
+# networks:
+#   minecraft_net:
+#     external: true
