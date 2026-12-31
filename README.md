@@ -1,47 +1,58 @@
-# Fluxer Minecraft Whitelist Bot
+# Fluxer2Whitelist
 
-Автономный Python-бот для управления вайтлистом Minecraft-сервера через self-hosted **Fluxer** и протокол **Source RCON**.
+A lightweight, standalone Python bot that manages a Minecraft server whitelist through a self-hosted **Fluxer** server and **Source RCON**.
 
-## Возможности
+## Features
 
-- **1 Fluxer-аккаунт = 1 основной Minecraft-никнейм** (самостоятельная привязка и смена с настраиваемым кулдауном).
-- **Дополнительные аккаунты от админов:** админ может привязать пользователю 2-й и последующие ники; пользователь может менять только свой основной аккаунт.
-- **Приватность в публичном канале:** сообщения с командами пользователей сразу удаляются; успешные уведомления оставляют упоминание пользователя Fluxer, но не раскрывают Minecraft-ник; статус и ошибки удаляются автоматически с задержкой.
-- **Оба режима Minecraft:** `offline-mode` (пиратка, проверка уникальности без учета регистра) и `online-mode` (лицензия, проверка существования аккаунта через Mojang API).
-- **Устойчивость к выключенному серверу:** если Minecraft оффлайн, операции попадают в `pending_add` / `pending_remove` и применяются автоматически, когда RCON снова доступен.
-- **Автоотзыв доступа:** при выходе пользователя с сервера Fluxer или потере требуемой роли удаляются все его аккаунты (в реальном времени через Gateway и дополнительно фоновой сверкой по REST API).
-- **Кик при смене/удалении:** старый ник не только удаляется из вайтлиста, но и сразу кикается с сервера.
-- **Кастомный префикс** команд (`BOT_PREFIX`) и отдельный админ-канал для логов и таблицы пользователей.
+- **1 Fluxer account = 1 primary Minecraft nickname** — users can bind and update their own primary account with a configurable cooldown (`CHANGE_COOLDOWN_HOURS`).
+- **One-time typo grace window** — right after first registration, users get 1 instant free correction within `FIRST_CHANGE_GRACE_MINUTES` (default `15` min) so a typo doesn't lock them behind a 24–48h cooldown. After that single fix (or once the window expires), the full global cooldown applies.
+- **Admin-managed extra accounts** — admins can bind secondary accounts to any user; regular users can only modify their primary account.
+- **Public channel privacy** — command messages in `WHITELIST_CHANNEL_ID` are deleted immediately; confirmation messages mention the Fluxer user without exposing the Minecraft nickname; status and error replies auto-delete after a short delay.
+- **Online & offline mode support** — supports both `offline-mode` (case-insensitive uniqueness) and `online-mode` (verification & UUID lookup via the Mojang API).
+- **Offline server resilience** — when Minecraft RCON is unreachable, changes are queued as `pending_add` / `pending_remove` in SQLite and applied automatically once the server comes back online.
+- **Auto-revoke on leave or role loss** — removes all bound accounts (primary and extra) via Gateway events (`GUILD_MEMBER_REMOVE`, `GUILD_MEMBER_UPDATE`) with a periodic REST API reconciliation loop as a safety net.
+- **Immediate kick on change/removal** — sends both `whitelist remove` and `kick` whenever a nickname is replaced or revoked.
+- **Customizable prefix** (`BOT_PREFIX`) and dedicated admin channel for audit logs and the full whitelist table.
 
-## Команды
+## Commands
 
-По умолчанию префикс `$` (настраивается в `.env` через `BOT_PREFIX`).
+Default prefix is `$` (configurable via `BOT_PREFIX` in `.env`).
 
-### Для пользователей (`WHITELIST_CHANNEL_ID`)
-| Команда | Описание |
+### User Commands (`WHITELIST_CHANNEL_ID`)
+| Command | Description |
 | :--- | :--- |
-| `$wl <ник>` | Добавить или изменить свой основной Minecraft-никнейм |
-| `$mywl` / `$status` | Показать свои привязанные аккаунты (автоудаление через `STATUS_DELETE_DELAY` сек) |
-| `$whelp` | Справка по командам |
+| `$wl <nick>` | Bind or change your primary Minecraft nickname |
+| `$mywl` / `$status` | Show your linked accounts (auto-deleted after `STATUS_DELETE_DELAY` sec) |
+| `$whelp` | Show command help |
 
-### Для администраторов (`ADMIN_IDS`)
-| Команда | Описание |
+### Admin Commands (`ADMIN_IDS`)
+| Command | Description |
 | :--- | :--- |
-| `$w <@user \| user_id> <ник>` | Привязать аккаунт пользователю (первый — основной, следующие — дополнительные) |
-| `$wdel <ник \| @user \| user_id>` | Удалить конкретный ник или все аккаунты пользователя |
-| `$wlist` | Вывести таблицу всех связок строго в `ADMIN_CHANNEL_ID` |
-| `$wsync` | Принудительно синхронизировать БД с Minecraft (полезно после вайпа) и перепроверить роли |
+| `$w <@user \| user_id> <nick>` | Bind an account to a user (first becomes primary, subsequent ones are extra) |
+| `$wdel <nick \| @user \| user_id>` | Remove a specific nickname or all accounts of a user |
+| `$wlist` | Print the full whitelist table strictly in `ADMIN_CHANNEL_ID` |
+| `$wsync` | Force-sync SQLite with Minecraft (useful after a wipe) and re-check member roles |
 
-## Быстрый старт
+## Quick Start (Prebuilt Image from GHCR)
 
-1. Скопируй пример конфигурации и заполни параметры:
-   ```bash
-   cp .env.example .env
-   ```
-2. Узнай API URL своего self-hosted Fluxer:
-   открой `https://<твой-домен>/.well-known/fluxer` и проверь поле `endpoints.api` (в `FLUXER_API_URL` указывай с `/v1`).
-3. Выдай боту права на сервере Fluxer: `View Channels`, `Send Messages`, `Read Message History`, `Manage Messages`.
-4. В `server.properties` сервера Minecraft включи вайтлист и RCON:
+On your server (e.g., a Debian Proxmox LXC with Docker):
+
+```yaml
+services:
+  fluxer-mc-wl:
+    image: ghcr.io/overlord7f/fluxer2whitelist:latest
+    container_name: fluxer-mc-wl
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+```
+
+1. Copy `.env.example` to `.env` and fill in your Fluxer token, IDs, and RCON settings.
+2. Check your self-hosted Fluxer API URL at `https://<your-domain>/.well-known/fluxer` (`endpoints.api`, append `/v1` if missing).
+3. Grant the bot these permissions in Fluxer: `View Channels`, `Send Messages`, `Read Message History`, `Manage Messages`.
+4. Enable whitelist and RCON in Minecraft's `server.properties`:
    ```properties
    white-list=true
    enforce-whitelist=true
@@ -49,26 +60,41 @@
    rcon.port=25575
    rcon.password=SUPER_SECRET_RCON_PASSWORD
    ```
-   Порт `25575` не пробрасывай наружу — подключай бот к Minecraft по внутренней Docker-сети или локальной сети.
-5. Запусти контейнер:
+   Never expose port `25575` publicly — keep it on an internal Docker or LAN network.
+5. Start the container:
    ```bash
-   docker compose up -d --build
+   docker compose pull
+   docker compose up -d
    docker compose logs -f fluxer-mc-wl
    ```
 
-## Структура проекта
+## Local Build
+
+```bash
+cp .env.example .env
+docker compose up -d --build
+```
+
+## CI/CD Workflows
+
+- **`.github/workflows/ci.yml`** — runs on pushes and PRs to `dev` and `main`: Python syntax check (`py_compile`), `ruff` lint (`F,E9`), and a test `docker build` (no push).
+- **`.github/workflows/docker-publish.yml`** — runs on pushes/merges to `main` and `v*.*.*` tags: builds and pushes the image to `ghcr.io/overlord7f/fluxer2whitelist`.
+
+## Project Structure
+
 ```text
-fluxer-mc-whitelist/
-├── GEMINI.md            # Контекст и правила проекта для Gemini CLI / Antigravity
-├── README.md            # Документация репозитория
-├── .env.example         # Шаблон переменных окружения
+Fluxer2Whitelist/
+├── .github/workflows/   # CI and Docker publish workflows
+├── .env.example         # Environment variable template
 ├── .gitignore
 ├── Dockerfile
+├── GEMINI.md            # AI agent context & architecture rules
+├── README.md
 ├── docker-compose.yml
 ├── requirements.txt
 └── app/
     ├── __init__.py
-    ├── bot.py           # Клиент Fluxer (REST + Gateway), команды и фоновые циклы
-    ├── db.py            # SQLite-хранилище (WAL, частичные уникальные индексы, pending)
-    └── rcon.py          # Асинхронный клиент Source RCON
+    ├── bot.py           # Fluxer REST + Gateway client, commands, background loops
+    ├── db.py            # SQLite storage (WAL mode, partial unique indexes, migrations)
+    └── rcon.py          # Async Source RCON client
 ```

@@ -57,12 +57,12 @@ class AsyncRCONClient:
                     timeout=self.timeout,
                 )
 
-                # Авторизация
+                # Authenticate
                 writer.write(self._pack(1, self.SERVERDATA_AUTH, self.password))
                 await asyncio.wait_for(writer.drain(), timeout=self.timeout)
 
                 auth_id, auth_type, _ = await self._read_packet(reader)
-                # Некоторые серверы сначала шлют пустой RESPONSE_VALUE перед AUTH_RESPONSE
+                # Some servers send an empty RESPONSE_VALUE packet before AUTH_RESPONSE
                 if auth_type == self.SERVERDATA_RESPONSE_VALUE:
                     auth_id, auth_type, _ = await self._read_packet(reader)
 

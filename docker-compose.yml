@@ -7,7 +7,7 @@ services:
       - .env
     volumes:
       - ./data:/data
-    # Подключи общую сеть с контейнером Minecraft, чтобы RCON не торчал наружу
+    # Attach a shared Docker network with your Minecraft server so RCON stays internal
     # networks:
     #   - minecraft_net
 

@@ -16,6 +16,7 @@ class WhitelistEntry:
     status: str  # active | pending_add | pending_remove
     updated_at: int
     added_by: str
+    change_count: int = 0
 
 
 class WhitelistDB:
@@ -39,10 +40,18 @@ class WhitelistDB:
                 is_primary INTEGER NOT NULL DEFAULT 1,
                 status TEXT NOT NULL DEFAULT 'active',
                 updated_at INTEGER NOT NULL,
-                added_by TEXT NOT NULL DEFAULT 'self'
+                added_by TEXT NOT NULL DEFAULT 'self',
+                change_count INTEGER NOT NULL DEFAULT 0
             )
             """
         )
+        # Backward-compatible migration for existing databases without change_count
+        cur = await self._conn.execute("PRAGMA table_info(whitelist_entries)")
+        columns = {row["name"] for row in await cur.fetchall()}
+        if "change_count" not in columns:
+            await self._conn.execute(
+                "ALTER TABLE whitelist_entries ADD COLUMN change_count INTEGER NOT NULL DEFAULT 0"
+            )
         await self._conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_nick
@@ -76,6 +85,7 @@ class WhitelistDB:
             status=row["status"],
             updated_at=row["updated_at"],
             added_by=row["added_by"],
+            change_count=row["change_count"],
         )
 
     async def get_by_nick(self, mc_nick: str) -> Optional[WhitelistEntry]:
@@ -129,7 +139,7 @@ class WhitelistDB:
         return [self._row_to_entry(r) for r in rows]
 
     async def get_pending_entries(self) -> list[WhitelistEntry]:
-        # Сначала удаления, потом добавления
+        # Process removals before additions
         cur = await self._conn.execute(
             """
             SELECT * FROM whitelist_entries
@@ -159,13 +169,14 @@ class WhitelistDB:
         is_primary: bool,
         status: str,
         added_by: str,
+        change_count: int = 0,
     ) -> WhitelistEntry:
         now = int(time.time())
         cur = await self._conn.execute(
             """
             INSERT INTO whitelist_entries
-                (fluxer_id, fluxer_name, mc_nick, mc_nick_lower, mc_uuid, is_primary, status, updated_at, added_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (fluxer_id, fluxer_name, mc_nick, mc_nick_lower, mc_uuid, is_primary, status, updated_at, added_by, change_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 fluxer_id,
@@ -177,6 +188,7 @@ class WhitelistDB:
                 status,
                 now,
                 added_by,
+                change_count,
             ),
         )
         await self._conn.commit()
@@ -191,7 +203,7 @@ class WhitelistDB:
         await self._conn.commit()
 
     async def mark_pending_remove(self, entry_id: int) -> None:
-        # Снимаем is_primary, чтобы пользователь мог сразу получить новый основной аккаунт
+        # Clear is_primary so the user can immediately bind a new primary account
         await self._conn.execute(
             "UPDATE whitelist_entries SET status = 'pending_remove', is_primary = 0 WHERE id = ?",
             (entry_id,),

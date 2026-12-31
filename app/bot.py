@@ -45,6 +45,7 @@ class Config:
     status_delete_delay: int
     error_delete_delay: int
     cooldown_hours: float
+    first_change_grace_minutes: float
     auto_revoke_enabled: bool
     rcon_retry_interval: int
     role_sync_interval: int
@@ -72,6 +73,7 @@ class Config:
             status_delete_delay=int(os.getenv("STATUS_DELETE_DELAY", "15")),
             error_delete_delay=int(os.getenv("ERROR_DELETE_DELAY", "15")),
             cooldown_hours=float(os.getenv("CHANGE_COOLDOWN_HOURS", "24")),
+            first_change_grace_minutes=float(os.getenv("FIRST_CHANGE_GRACE_MINUTES", "15")),
             auto_revoke_enabled=_env_bool("AUTO_REVOKE_ENABLED", True),
             rcon_retry_interval=int(os.getenv("RCON_RETRY_INTERVAL", "60")),
             role_sync_interval=int(os.getenv("ROLE_SYNC_INTERVAL", "300")),
@@ -151,7 +153,7 @@ class FluxerWhitelistBot:
         await self.send_message(self.cfg.admin_channel_id, f"`[{ts}]` {text}")
 
     async def get_guild_member(self, user_id: str) -> tuple[str, Optional[dict[str, Any]]]:
-        """Возвращает ('ok', member) | ('not_found', None) | ('error', None)."""
+        """Return ('ok', member) | ('not_found', None) | ('error', None)."""
         status, data = await self.api_request("GET", f"/guilds/{self.cfg.guild_id}/members/{user_id}")
         if status == 200 and isinstance(data, dict):
             return "ok", data
@@ -187,7 +189,7 @@ class FluxerWhitelistBot:
     # ---------------- Mojang & Minecraft RCON ----------------
 
     async def validate_mc_nick(self, raw_nick: str) -> tuple[bool, str, Optional[str]]:
-        """Возвращает (ok, normalized_nick_or_error, uuid_or_none)."""
+        """Return (ok, normalized_nick_or_error, uuid_or_none)."""
         if not MC_NICK_RE.match(raw_nick):
             return False, "Неверный формат ника. Разрешены латинские буквы, цифры и `_` (от 3 до 16 символов).", None
 
@@ -209,7 +211,7 @@ class FluxerWhitelistBot:
             return False, "Сервис проверки лицензии Mojang временно недоступен. Попробуй позже.", None
 
     async def rcon_add(self, mc_nick: str) -> tuple[bool, str]:
-        """Возвращает (online_success, response_or_error). Поднимает RCONError при логической ошибке."""
+        """Return (online_success, response_or_error). Raises RCONError on logical rejection."""
         try:
             resp = await self.rcon.execute(f"whitelist add {mc_nick}")
             lower = resp.lower()
@@ -237,7 +239,7 @@ class FluxerWhitelistBot:
             log.error("Ошибка авторизации RCON: %s", exc)
             return False
 
-    # ---------------- Команды ----------------
+    # ---------------- Commands ----------------
 
     @staticmethod
     def _parse_user_id(token: str) -> Optional[str]:
@@ -262,7 +264,7 @@ class FluxerWhitelistBot:
         author_id = str(author.get("id", ""))
         author_name = author.get("global_name") or author.get("username") or author_id
 
-        # Работаем только в целевых каналах
+        # Handle commands only in the configured target channels
         if channel_id not in (self.cfg.whitelist_channel_id, self.cfg.admin_channel_id):
             return
 
@@ -273,7 +275,7 @@ class FluxerWhitelistBot:
         cmd = parts[0].lower()
         args = parts[1:]
 
-        # В публичном канале всегда удаляем исходную команду пользователя
+        # Always delete the original command message in the public whitelist channel
         if channel_id == self.cfg.whitelist_channel_id and message_id:
             await self.delete_message(channel_id, message_id)
 
@@ -347,7 +349,7 @@ class FluxerWhitelistBot:
             return
         new_nick = nick_or_err
 
-        # Проверка, не занят ли ник другим пользователем
+        # Reject if the nickname is already bound to another user or already linked to this user
         existing_nick = await self.db.get_by_nick(new_nick)
         if existing_nick:
             if existing_nick.fluxer_id != author_id:
@@ -373,7 +375,7 @@ class FluxerWhitelistBot:
 
         primary = await self.db.get_user_primary(author_id)
 
-        # ---- Кейс 1: Первичное добавление основного аккаунта ----
+        # ---- Case 1: First-time registration of the primary account ----
         if primary is None:
             try:
                 online_ok, _ = await self.rcon_add(new_nick)
@@ -392,11 +394,19 @@ class FluxerWhitelistBot:
                 is_primary=True,
                 status=status,
                 added_by="self",
+                change_count=0,
             )
+
+            grace_hint = ""
+            if self.cfg.first_change_grace_minutes > 0:
+                grace_hint = (
+                    f" Если ошибся в нике, есть 1 быстрое исправление в течение "
+                    f"{self.cfg.first_change_grace_minutes:g} мин."
+                )
 
             if online_ok:
                 await self.send_message(
-                    channel_id, f"<@{author_id}> Аккаунт успешно добавлен в вайтлист."
+                    channel_id, f"<@{author_id}> Аккаунт успешно добавлен в вайтлист.{grace_hint}"
                 )
                 await self.log_admin(
                     f"**ADD** <@{author_id}> (`{author_name}`) -> `{new_nick}` (primary, active)"
@@ -404,16 +414,24 @@ class FluxerWhitelistBot:
             else:
                 await self.send_message(
                     channel_id,
-                    f"<@{author_id}> Заявка принята — аккаунт будет добавлен в вайтлист, как только сервер Minecraft включится.",
+                    f"<@{author_id}> Заявка принята — аккаунт будет добавлен в вайтлист, как только сервер Minecraft включится.{grace_hint}",
                 )
                 await self.log_admin(
                     f"**ADD [PENDING]** <@{author_id}> (`{author_name}`) -> `{new_nick}` (сервер оффлайн)"
                 )
             return
 
-        # ---- Кейс 2: Смена основного аккаунта ----
-        if self.cfg.cooldown_hours > 0 and author_id not in self.cfg.admin_ids:
-            elapsed = time.time() - primary.updated_at
+        # ---- Case 2: Changing the primary account ----
+        # Allow one instant free typo correction within FIRST_CHANGE_GRACE_MINUTES after first registration
+        elapsed = time.time() - primary.updated_at
+        grace_window_sec = self.cfg.first_change_grace_minutes * 60
+        is_grace_fix = (
+            self.cfg.first_change_grace_minutes > 0
+            and primary.change_count == 0
+            and elapsed <= grace_window_sec
+        )
+
+        if not is_grace_fix and self.cfg.cooldown_hours > 0 and author_id not in self.cfg.admin_ids:
             cooldown_sec = self.cfg.cooldown_hours * 3600
             if elapsed < cooldown_sec:
                 left_min = int((cooldown_sec - elapsed) // 60) + 1
@@ -427,8 +445,10 @@ class FluxerWhitelistBot:
                 return
 
         old_nick = primary.mc_nick
+        next_change_count = primary.change_count + 1
+        grace_tag = " [GRACE FIX]" if is_grace_fix else ""
 
-        # Если старый ник еще не был добавлен на сервер (был pending_add), просто удаляем его из БД
+        # If the old nickname was never applied on the server (pending_add), just delete it from SQLite
         if primary.status == "pending_add":
             await self.db.delete_entry(primary.id)
             try:
@@ -447,6 +467,7 @@ class FluxerWhitelistBot:
                 is_primary=True,
                 status=status,
                 added_by="self",
+                change_count=next_change_count,
             )
             msg = (
                 f"<@{author_id}> Основной аккаунт успешно изменен."
@@ -455,11 +476,11 @@ class FluxerWhitelistBot:
             )
             await self.send_message(channel_id, msg)
             await self.log_admin(
-                f"**CHANGE** <@{author_id}> (`{author_name}`): `{old_nick}` (pending) -> `{new_nick}` ({status})"
+                f"**CHANGE{grace_tag}** <@{author_id}> (`{author_name}`): `{old_nick}` (pending) -> `{new_nick}` ({status})"
             )
             return
 
-        # Старый ник был активен — пытаемся убрать + кикнуть и добавить новый
+        # Old nickname was active — remove + kick it, then add the new one
         removed_now = await self.rcon_remove_and_kick(old_nick)
         if removed_now:
             await self.db.delete_entry(primary.id)
@@ -469,7 +490,7 @@ class FluxerWhitelistBot:
         try:
             added_now, _ = await self.rcon_add(new_nick)
         except RCONError as exc:
-            # Откатывать удаление не нужно, но предупредим админа
+            # Do not roll back the removal; notify the admin channel
             await self.send_temp_message(
                 channel_id, f"<@{author_id}> Ошибка добавления нового ника: {exc}", self.cfg.error_delete_delay
             )
@@ -487,12 +508,13 @@ class FluxerWhitelistBot:
             is_primary=True,
             status=new_status,
             added_by="self",
+            change_count=next_change_count,
         )
 
         if removed_now and added_now:
             await self.send_message(channel_id, f"<@{author_id}> Основной аккаунт успешно изменен.")
             await self.log_admin(
-                f"**CHANGE** <@{author_id}> (`{author_name}`): `{old_nick}` -> `{new_nick}` (active)"
+                f"**CHANGE{grace_tag}** <@{author_id}> (`{author_name}`): `{old_nick}` -> `{new_nick}` (active)"
             )
         else:
             await self.send_message(
@@ -500,7 +522,7 @@ class FluxerWhitelistBot:
                 f"<@{author_id}> Изменение принято — аккаунт будет обновлен, как только сервер Minecraft включится.",
             )
             await self.log_admin(
-                f"**CHANGE [PENDING]** <@{author_id}> (`{author_name}`): `{old_nick}` -> `{new_nick}`"
+                f"**CHANGE{grace_tag} [PENDING]** <@{author_id}> (`{author_name}`): `{old_nick}` -> `{new_nick}`"
             )
 
     async def cmd_user_status(
@@ -573,7 +595,7 @@ class FluxerWhitelistBot:
         _, member = await self.get_guild_member(target_id)
         target_name = self._extract_member_name(member, target_id)
 
-        # Если у пользователя еще нет основного — делаем основным, иначе дополнительным
+        # Promote to primary if the user has no primary account yet; otherwise add as extra
         has_primary = await self.db.get_user_primary(target_id) is not None
         is_primary = not has_primary
 
@@ -592,11 +614,12 @@ class FluxerWhitelistBot:
             is_primary=is_primary,
             status=status,
             added_by=f"admin:{author_id}",
+            change_count=0,
         )
 
         kind_ru = "основной" if is_primary else "дополнительный"
         if channel_id == self.cfg.whitelist_channel_id:
-            # В публичном канале не светим MC-ник
+            # Never expose the Minecraft nickname in the public channel
             pub_text = (
                 f"<@{target_id}> Администратор добавил {kind_ru} аккаунт в вайтлист."
                 if online_ok
@@ -691,7 +714,7 @@ class FluxerWhitelistBot:
             kind = "primary" if e.is_primary else "extra"
             rows.append(f"{e.fluxer_id:<20} | {uname:<16} | {e.mc_nick:<16} | {kind:<7} | {e.status:<14}")
 
-        # Разбиваем на чанки, чтобы уложиться в лимит длины сообщения (2000 символов)
+        # Split output into chunks to stay within the 2000-character message limit
         chunks: list[str] = []
         current: list[str] = []
         cur_len = 0
@@ -726,7 +749,7 @@ class FluxerWhitelistBot:
             await self.sync_roles_once()
 
         entries = await self.db.get_all_entries(include_pending_remove=True)
-        # Сначала все pending_remove, затем все active и pending_add
+        # Process pending_remove entries first, then active and pending_add
         removals = [e for e in entries if e.status == "pending_remove"]
         additions = [e for e in entries if e.status in ("active", "pending_add")]
 
@@ -765,7 +788,7 @@ class FluxerWhitelistBot:
         if channel_id != self.cfg.admin_channel_id:
             await self.send_temp_message(channel_id, "Синхронизация выполнена (подробности в админ-канале).", 10)
 
-    # ---------------- Отзыв доступа и фоновые циклы ----------------
+    # ---------------- Revocation & Background Loops ----------------
 
     async def revoke_user_accounts(self, fluxer_id: str, reason: str) -> tuple[list[str], list[str]]:
         entries = await self.db.get_user_entries(fluxer_id, include_pending_remove=False)
@@ -808,14 +831,14 @@ class FluxerWhitelistBot:
             if e.status == "pending_remove":
                 ok = await self.rcon_remove_and_kick(e.mc_nick)
                 if not ok:
-                    return  # Сервер всё ещё выключен
+                    return  # Server is still offline
                 await self.db.delete_entry(e.id)
                 done_rem.append(e.mc_nick)
             elif e.status == "pending_add":
                 try:
                     ok, _ = await self.rcon_add(e.mc_nick)
                     if not ok:
-                        return  # Сервер всё ещё выключен
+                        return  # Server is still offline
                     await self.db.update_status(e.id, "active")
                     done_add.append(e.mc_nick)
                 except RCONError as exc:
@@ -906,7 +929,7 @@ class FluxerWhitelistBot:
                 roles = data.get("roles")
                 if user_id and user_id not in self.cfg.admin_ids and isinstance(roles, list):
                     if self.cfg.required_role_id not in [str(r) for r in roles]:
-                        # Перепроверяем через REST на случай частичного payload
+                        # Re-check via REST in case the Gateway payload is partial
                         state, member = await self.get_guild_member(user_id)
                         if state == "ok" and member is not None:
                             actual_roles = [str(r) for r in member.get("roles", [])]
@@ -983,7 +1006,7 @@ class FluxerWhitelistBot:
                                         )
                                     )
 
-                            elif op == 1:  # Сервер запрашивает немедленный heartbeat
+                            elif op == 1:  # Server requested immediate heartbeat
                                 await ws.send(json.dumps({"op": 1, "d": self._seq}))
 
                             elif op == 7:  # RECONNECT
