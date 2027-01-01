@@ -5,7 +5,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Optional
 
 import aiohttp
@@ -155,7 +155,7 @@ class FluxerWhitelistBot:
             asyncio.create_task(_later())
 
     async def log_admin(self, text: str) -> None:
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        ts = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z").strip()
         await self.send_message(self.cfg.admin_channel_id, f"`[{ts}]` {text}")
 
     async def get_guild_member(self, user_id: str) -> tuple[str, Optional[dict[str, Any]]]:
@@ -448,16 +448,9 @@ class FluxerWhitelistBot:
                 change_count=0,
             )
 
-            grace_hint = ""
-            if self.cfg.first_change_grace_minutes > 0:
-                grace_hint = (
-                    f" Если ошибся в нике, есть 1 быстрое исправление в течение "
-                    f"{self.cfg.first_change_grace_minutes:g} мин."
-                )
-
             if online_ok:
                 await self.send_message(
-                    channel_id, f"<@{author_id}> Аккаунт успешно добавлен в WhiteList.{grace_hint}"
+                    channel_id, f"<@{author_id}> успешно добавлен в WhiteList."
                 )
                 await self.log_admin(
                     f"**ADD** <@{author_id}> (`{author_name}`) -> `{new_nick}` (primary, active)"
@@ -465,7 +458,7 @@ class FluxerWhitelistBot:
             else:
                 await self.send_message(
                     channel_id,
-                    f"<@{author_id}> Заявка принята — аккаунт будет добавлен в WhiteList, как только сервер включится.{grace_hint}",
+                    f"<@{author_id}> Заявка принята — аккаунт будет добавлен в WhiteList, как только сервер включится.",
                 )
                 await self.log_admin(
                     f"**ADD [PENDING]** <@{author_id}> (`{author_name}`) -> `{new_nick}` (сервер offline)"
@@ -757,13 +750,13 @@ class FluxerWhitelistBot:
             await self.send_message(self.cfg.admin_channel_id, "Таблица WhiteList пуста.")
             return
 
-        header = f"{'Fluxer ID':<20} | {'User':<16} | {'MC Nick':<16} | {'Тип':<7} | {'Статус':<14}"
+        header = f"{'Fluxer ID':<20} | {'Fluxer Username':<16} | {'Minecraft Username':<18} | {'Type':<7} | {'Status':<14}"
         sep = "-" * len(header)
         rows = [header, sep]
         for e in entries:
             uname = (e.fluxer_name or "-")[:16]
             kind = "primary" if e.is_primary else "extra"
-            rows.append(f"{e.fluxer_id:<20} | {uname:<16} | {e.mc_nick:<16} | {kind:<7} | {e.status:<14}")
+            rows.append(f"{e.fluxer_id:<20} | {uname:<16} | {e.mc_nick:<18} | {kind:<7} | {e.status:<14}")
 
         # Split output into chunks to stay within the 2000-character message limit
         chunks: list[str] = []
