@@ -1,6 +1,9 @@
 services:
   fluxer-mc-wl:
-    build: .
+    # Pull prebuilt image from GHCR (set IMAGE_TAG=dev in .env for the dev branch)
+    image: ghcr.io/overlord7f/fluxer2whitelist:${IMAGE_TAG:-latest}
+    # Uncomment to build locally instead of pulling from GHCR
+    # build: .
     container_name: fluxer-mc-wl
     restart: unless-stopped
     env_file:

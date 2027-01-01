@@ -81,7 +81,7 @@ class Config:
             mc_rcon_port=int(os.getenv("MC_RCON_PORT", "25575")),
             mc_rcon_password=os.environ["MC_RCON_PASSWORD"],
             mc_online_mode=_env_bool("MC_ONLINE_MODE", False),
-            kick_reason=os.getenv("KICK_REASON", "Ваш никнейм был изменен или удален из вайтлиста"),
+            kick_reason=os.getenv("KICK_REASON", "Your nickname was changed or removed from the whitelist"),
             db_path=os.getenv("DB_PATH", "/data/whitelist.db"),
         )
 
@@ -96,6 +96,12 @@ class FluxerWhitelistBot:
         self._seq: Optional[int] = None
         self._session_id: Optional[str] = None
         self._bg_tasks: list[asyncio.Task] = []
+        self._rcon_auth_alerted: bool = False
+        self._started_at: float = time.time()
+        self._gateway_connected: bool = False
+        self._gateway_connected_at: Optional[float] = None
+        self._last_event_name: Optional[str] = None
+        self._last_event_at: Optional[float] = None
 
     # ---------------- Fluxer REST API ----------------
 
@@ -129,7 +135,7 @@ class FluxerWhitelistBot:
         )
         if status in (200, 201) and isinstance(data, dict):
             return data.get("id")
-        log.warning("Не удалось отправить сообщение в %s (%s): %s", channel_id, status, data)
+        log.warning("Failed to send message to %s (%s): %s", channel_id, status, data)
         return None
 
     async def delete_message(self, channel_id: str, message_id: str) -> None:
@@ -137,7 +143,7 @@ class FluxerWhitelistBot:
             "DELETE", f"/channels/{channel_id}/messages/{message_id}"
         )
         if status not in (200, 204, 404):
-            log.warning("Не удалось удалить сообщение %s/%s (%s): %s", channel_id, message_id, status, data)
+            log.warning("Failed to delete message %s/%s (%s): %s", channel_id, message_id, status, data)
 
     async def send_temp_message(self, channel_id: str, content: str, delay: int) -> None:
         msg_id = await self.send_message(channel_id, content)
@@ -159,7 +165,7 @@ class FluxerWhitelistBot:
             return "ok", data
         if status == 404:
             return "not_found", None
-        log.warning("Ошибка GET member %s (%s): %s", user_id, status, data)
+        log.warning("GET member %s failed (%s): %s", user_id, status, data)
         return "error", None
 
     @staticmethod
@@ -204,24 +210,64 @@ class FluxerWhitelistBot:
                     return True, data["name"], data.get("id")
                 if resp.status in (204, 404):
                     return False, "Лицензионный аккаунт Minecraft с таким ником не найден в Mojang.", None
-                log.warning("Mojang API вернул %s для %s", resp.status, raw_nick)
+                log.warning("Mojang API returned %s for %s", resp.status, raw_nick)
                 return False, "Не удалось проверить ник в Mojang API. Попробуй чуть позже.", None
         except Exception as exc:
-            log.warning("Ошибка запроса к Mojang API: %s", exc)
+            log.warning("Mojang API request error: %s", exc)
             return False, "Сервис проверки лицензии Mojang временно недоступен. Попробуй позже.", None
+
+    async def _notify_rcon_auth_error(self, context: str, exc: Exception) -> None:
+        log.error("RCON auth failed during %s: %s", context, exc)
+        if not self._rcon_auth_alerted and self.http is not None:
+            self._rcon_auth_alerted = True
+            await self.log_admin(
+                f"**RCON AUTH ERROR** ({context}): неверный пароль RCON (`{self.cfg.mc_rcon_host}:{self.cfg.mc_rcon_port}`). "
+                "Проверьте `MC_RCON_PASSWORD` и `rcon.password` в `server.properties`. "
+                "Повторные уведомления подавлены до успешного подключения."
+            )
+
+    async def check_rcon_on_startup(self) -> None:
+        log.info(
+            "Checking Minecraft RCON connectivity at %s:%s (online_mode=%s)...",
+            self.cfg.mc_rcon_host,
+            self.cfg.mc_rcon_port,
+            self.cfg.mc_online_mode,
+        )
+        try:
+            resp = await self.rcon.execute("list")
+            self._rcon_auth_alerted = False
+            log.info(
+                "RCON startup check succeeded (%s:%s): %s",
+                self.cfg.mc_rcon_host,
+                self.cfg.mc_rcon_port,
+                resp or "<empty response>",
+            )
+        except RCONAuthError as exc:
+            await self._notify_rcon_auth_error("startup check", exc)
+        except RCONUnavailableError as exc:
+            log.error(
+                "RCON startup check FAILED (unavailable): %s. Verify Minecraft is running, enable-rcon=true, port %s is reachable from this container, and MC_RCON_HOST=%s is correct.",
+                exc,
+                self.cfg.mc_rcon_port,
+                self.cfg.mc_rcon_host,
+            )
+        except RCONError as exc:
+            log.error("RCON startup check FAILED: %s", exc)
 
     async def rcon_add(self, mc_nick: str) -> tuple[bool, str]:
         """Return (online_success, response_or_error). Raises RCONError on logical rejection."""
         try:
             resp = await self.rcon.execute(f"whitelist add {mc_nick}")
+            self._rcon_auth_alerted = False
             lower = resp.lower()
             if "does not exist" in lower or "not found" in lower:
                 raise RCONError(f"Сервер Minecraft отклонил ник: {resp}")
             return True, resp
-        except RCONUnavailableError:
+        except RCONUnavailableError as exc:
+            log.warning("RCON 'whitelist add %s' queued as pending (%s)", mc_nick, exc)
             return False, "offline"
         except RCONAuthError as exc:
-            log.error("Ошибка авторизации RCON: %s", exc)
+            await self._notify_rcon_auth_error(f"whitelist add {mc_nick}", exc)
             return False, "auth_error"
 
     async def rcon_remove_and_kick(self, mc_nick: str) -> bool:
@@ -232,11 +278,13 @@ class FluxerWhitelistBot:
                     f"kick {mc_nick} {self.cfg.kick_reason}",
                 ]
             )
+            self._rcon_auth_alerted = False
             return True
-        except RCONUnavailableError:
+        except RCONUnavailableError as exc:
+            log.warning("RCON 'whitelist remove/kick %s' queued as pending (%s)", mc_nick, exc)
             return False
         except RCONAuthError as exc:
-            log.error("Ошибка авторизации RCON: %s", exc)
+            await self._notify_rcon_auth_error(f"whitelist remove/kick {mc_nick}", exc)
             return False
 
     # ---------------- Commands ----------------
@@ -293,13 +341,15 @@ class FluxerWhitelistBot:
             await self.cmd_admin_list(channel_id, author_id)
         elif cmd == "wsync":
             await self.cmd_admin_sync(channel_id, author_id)
+        elif cmd == "whealth":
+            await self.cmd_admin_health(channel_id, author_id)
         elif cmd == "whelp":
             await self.cmd_help(channel_id, author_id)
 
     async def cmd_help(self, channel_id: str, author_id: str) -> None:
         p = self.cfg.prefix
         lines = [
-            f"**Команды вайтлиста (префикс `{p}`):**",
+            f"**Команды WhiteList (префикс `{p}`):**",
             f"• `{p}wl <ник>` — добавить или изменить свой основной Minecraft-никнейм",
             f"• `{p}mywl` — посмотреть свои привязанные аккаунты (сообщение удалится через {self.cfg.status_delete_delay}с)",
         ]
@@ -311,6 +361,7 @@ class FluxerWhitelistBot:
                 f"• `{p}wdel <ник | @user>` — удалить конкретный ник или все аккаунты пользователя",
                 f"• `{p}wlist` — вывести таблицу всех пользователей (всегда в админ-канал)",
                 f"• `{p}wsync` — принудительно синхронизировать БД с Minecraft и проверить роли",
+                f"• `{p}whealth` — статус RCON, Fluxer Gateway/REST, БД и очереди pending",
             ])
         if channel_id == self.cfg.whitelist_channel_id:
             await self.send_temp_message(channel_id, "\n".join(lines), self.cfg.status_delete_delay)
@@ -328,7 +379,7 @@ class FluxerWhitelistBot:
         if not await self.user_has_access(author_id, msg_member):
             await self.send_temp_message(
                 channel_id,
-                f"<@{author_id}> У тебя нет необходимой роли для добавления в вайтлист.",
+                f"<@{author_id}> У тебя нет необходимой роли для добавления в WhiteList.",
                 self.cfg.error_delete_delay,
             )
             return
@@ -406,7 +457,7 @@ class FluxerWhitelistBot:
 
             if online_ok:
                 await self.send_message(
-                    channel_id, f"<@{author_id}> Аккаунт успешно добавлен в вайтлист.{grace_hint}"
+                    channel_id, f"<@{author_id}> Аккаунт успешно добавлен в WhiteList.{grace_hint}"
                 )
                 await self.log_admin(
                     f"**ADD** <@{author_id}> (`{author_name}`) -> `{new_nick}` (primary, active)"
@@ -414,10 +465,10 @@ class FluxerWhitelistBot:
             else:
                 await self.send_message(
                     channel_id,
-                    f"<@{author_id}> Заявка принята — аккаунт будет добавлен в вайтлист, как только сервер Minecraft включится.{grace_hint}",
+                    f"<@{author_id}> Заявка принята — аккаунт будет добавлен в WhiteList, как только сервер включится.{grace_hint}",
                 )
                 await self.log_admin(
-                    f"**ADD [PENDING]** <@{author_id}> (`{author_name}`) -> `{new_nick}` (сервер оффлайн)"
+                    f"**ADD [PENDING]** <@{author_id}> (`{author_name}`) -> `{new_nick}` (сервер offline)"
                 )
             return
 
@@ -546,7 +597,7 @@ class FluxerWhitelistBot:
             return
 
         status_map = {"active": "активен", "pending_add": "ожидает включения сервера"}
-        lines = [f"<@{author_id}> **Твои аккаунты в вайтлисте:**"]
+        lines = [f"<@{author_id}> **Твои аккаунты в WhiteList:**"]
         for e in entries:
             kind = "основной" if e.is_primary else "доп. (админ)"
             st = status_map.get(e.status, e.status)
@@ -621,7 +672,7 @@ class FluxerWhitelistBot:
         if channel_id == self.cfg.whitelist_channel_id:
             # Never expose the Minecraft nickname in the public channel
             pub_text = (
-                f"<@{target_id}> Администратор добавил {kind_ru} аккаунт в вайтлист."
+                f"<@{target_id}> Администратор добавил {kind_ru} аккаунт в WhiteList."
                 if online_ok
                 else f"<@{target_id}> Администратор добавил {kind_ru} аккаунт (применится при включении сервера)."
             )
@@ -655,7 +706,7 @@ class FluxerWhitelistBot:
         if target_id:
             removed, pending = await self.revoke_user_accounts(target_id, reason=f"удалено админом <@{author_id}>")
             if not removed and not pending:
-                msg = f"У пользователя <@{target_id}> нет аккаунтов в вайтлисте."
+                msg = f"У пользователя <@{target_id}> нет аккаунтов в WhiteList."
             else:
                 msg = f"Аккаунты <@{target_id}> сняты: удалено сразу {len(removed)}, в очереди {len(pending)}."
             if channel_id == self.cfg.whitelist_channel_id:
@@ -667,7 +718,7 @@ class FluxerWhitelistBot:
         entry = await self.db.get_by_nick(args[0])
         if not entry:
             await self.send_temp_message(
-                channel_id, "Такой никнейм не найден в базе вайтлиста.", self.cfg.error_delete_delay
+                channel_id, "Такой никнейм не найден в базе WhiteList.", self.cfg.error_delete_delay
             )
             return
 
@@ -681,7 +732,7 @@ class FluxerWhitelistBot:
             else:
                 await self.db.mark_pending_remove(entry.id)
 
-        state_txt = "удален из вайтлиста" if done_now else "поставлен в очередь на удаление (сервер оффлайн)"
+        state_txt = "удален из WhiteList" if done_now else "поставлен в очередь на удаление (сервер offline)"
         if channel_id == self.cfg.whitelist_channel_id:
             await self.send_temp_message(
                 channel_id, f"Аккаунт пользователя <@{entry.fluxer_id}> {state_txt}.", self.cfg.status_delete_delay
@@ -703,7 +754,7 @@ class FluxerWhitelistBot:
 
         entries = await self.db.get_all_entries(include_pending_remove=True)
         if not entries:
-            await self.send_message(self.cfg.admin_channel_id, "Таблица вайтлиста пуста.")
+            await self.send_message(self.cfg.admin_channel_id, "Таблица WhiteList пуста.")
             return
 
         header = f"{'Fluxer ID':<20} | {'User':<16} | {'MC Nick':<16} | {'Тип':<7} | {'Статус':<14}"
@@ -729,7 +780,7 @@ class FluxerWhitelistBot:
         if current:
             chunks.append("```text\n" + "\n".join(current) + "\n```")
 
-        await self.send_message(self.cfg.admin_channel_id, f"**Текущий вайтлист ({len(entries)} записей):**")
+        await self.send_message(self.cfg.admin_channel_id, f"**Текущий WhiteList ({len(entries)} записей):**")
         for ch in chunks:
             await self.send_message(self.cfg.admin_channel_id, ch)
 
@@ -777,16 +828,107 @@ class FluxerWhitelistBot:
                         errors += 1
                         break
                 except RCONError as exc:
-                    log.warning("wsync ошибка для %s: %s", e.mc_nick, exc)
+                    log.warning("wsync error for %s: %s", e.mc_nick, exc)
                     errors += 1
 
         report = (
             f"**WSYNC** (<@{author_id}>): подтверждено/добавлено `{added_cnt}`, "
-            f"удалено `{removed_cnt}`, ошибок/оффлайн `{errors}`."
+            f"удалено `{removed_cnt}`, ошибок/offline `{errors}`."
         )
         await self.log_admin(report)
         if channel_id != self.cfg.admin_channel_id:
             await self.send_temp_message(channel_id, "Синхронизация выполнена (подробности в админ-канале).", 10)
+
+    @staticmethod
+    def _format_duration(seconds: float) -> str:
+        total = max(0, int(seconds))
+        days, rem = divmod(total, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins, secs = divmod(rem, 60)
+        parts: list[str] = []
+        if days:
+            parts.append(f"{days}d")
+        if hours or days:
+            parts.append(f"{hours}h")
+        if mins or hours or days:
+            parts.append(f"{mins}m")
+        parts.append(f"{secs}s")
+        return " ".join(parts)
+
+    async def cmd_admin_health(self, channel_id: str, author_id: str) -> None:
+        if author_id not in self.cfg.admin_ids:
+            await self.send_temp_message(
+                channel_id, f"<@{author_id}> Команда доступна только администраторам.", self.cfg.error_delete_delay
+            )
+            return
+
+        # 1. Live Minecraft RCON check
+        rcon_t0 = time.monotonic()
+        try:
+            rcon_resp = await self.rcon.execute("list")
+            rcon_ms = int((time.monotonic() - rcon_t0) * 1000)
+            self._rcon_auth_alerted = False
+            rcon_line = f"`online` ({rcon_ms} ms) — `{rcon_resp or 'empty response'}`"
+        except RCONAuthError:
+            rcon_line = "`auth_error` (invalid RCON password)"
+        except RCONUnavailableError as exc:
+            rcon_line = f"`offline` ({exc})"
+        except RCONError as exc:
+            rcon_line = f"`error` ({exc})"
+
+        # 2. Live Fluxer REST API check (verifies token + guild access)
+        rest_t0 = time.monotonic()
+        try:
+            api_status, _ = await self.api_request("GET", f"/guilds/{self.cfg.guild_id}")
+            rest_ms = int((time.monotonic() - rest_t0) * 1000)
+            if api_status == 200:
+                rest_line = f"`ok` ({rest_ms} ms, HTTP 200)"
+            else:
+                rest_line = f"`warning` ({rest_ms} ms, HTTP {api_status})"
+        except Exception as exc:
+            rest_line = f"`error` ({type(exc).__name__}: {exc})"
+
+        # 3. Database & pending queue counts
+        entries = await self.db.get_all_entries(include_pending_remove=True)
+        active_cnt = sum(1 for e in entries if e.status == "active")
+        pending_add_cnt = sum(1 for e in entries if e.status == "pending_add")
+        pending_rem_cnt = sum(1 for e in entries if e.status == "pending_remove")
+
+        # 4. Gateway & uptime stats
+        uptime_str = self._format_duration(time.time() - self._started_at)
+        if self._gateway_connected:
+            gw_since = (
+                self._format_duration(time.time() - self._gateway_connected_at)
+                if self._gateway_connected_at
+                else "?"
+            )
+            gw_line = f"`connected` (for {gw_since}, seq={self._seq})"
+        else:
+            gw_line = f"`disconnected` (seq={self._seq})"
+
+        if self._last_event_name and self._last_event_at:
+            ago = self._format_duration(time.time() - self._last_event_at)
+            event_line = f"`{self._last_event_name}` ({ago} ago)"
+        else:
+            event_line = "`none`"
+
+        lines = [
+            "**Bot Health Check**",
+            f"• **Uptime:** `{uptime_str}`",
+            f"• **Minecraft RCON** (`{self.cfg.mc_rcon_host}:{self.cfg.mc_rcon_port}`, online_mode=`{self.cfg.mc_online_mode}`): {rcon_line}",
+            f"• **Fluxer Gateway:** {gw_line}",
+            f"• **Fluxer REST API:** {rest_line}",
+            f"• **Last Gateway Event:** {event_line}",
+            f"• **DB Entries:** `{len(entries)}` total (`active`: `{active_cnt}`, `pending_add`: `{pending_add_cnt}`, `pending_remove`: `{pending_rem_cnt}`)",
+            f"• **Auto-revoke:** `{'enabled' if self.cfg.auto_revoke_enabled else 'disabled'}` (required role: `{'set' if self.cfg.required_role_id else 'none'}`)",
+            f"• **Intervals:** retry=`{self.cfg.rcon_retry_interval}s`, role_sync=`{self.cfg.role_sync_interval}s`",
+        ]
+        await self.send_message(self.cfg.admin_channel_id, "\n".join(lines))
+
+        if channel_id != self.cfg.admin_channel_id:
+            await self.send_temp_message(
+                channel_id, "Отчет о состоянии отправлен в админ-канал.", self.cfg.status_delete_delay
+            )
 
     # ---------------- Revocation & Background Loops ----------------
 
@@ -841,9 +983,19 @@ class FluxerWhitelistBot:
                         return  # Server is still offline
                     await self.db.update_status(e.id, "active")
                     done_add.append(e.mc_nick)
+                    # Notify the user in the public channel without exposing the Minecraft nickname
+                    await self.send_message(
+                        self.cfg.whitelist_channel_id,
+                        f"<@{e.fluxer_id}> Сервер снова online — твой аккаунт добавлен в WhiteList.",
+                    )
                 except RCONError as exc:
                     await self.log_admin(
                         f"**PENDING ERROR** Ник `{e.mc_nick}` (<@{e.fluxer_id}>) отклонен сервером: {exc}. Запись удалена."
+                    )
+                    await self.send_temp_message(
+                        self.cfg.whitelist_channel_id,
+                        f"<@{e.fluxer_id}> Не удалось добавить аккаунт в WhiteList (сервер отклонил ник). Попробуй снова командой `{self.cfg.prefix}wl <ник>`.",
+                        self.cfg.error_delete_delay,
                     )
                     await self.db.delete_entry(e.id)
 
@@ -853,7 +1005,7 @@ class FluxerWhitelistBot:
                 summary.append(f"добавлены: `{', '.join(done_add)}`")
             if done_rem:
                 summary.append(f"удалены: `{', '.join(done_rem)}`")
-            await self.log_admin(f"**QUEUE APPLIED** Сервер онлайн — {'; '.join(summary)}")
+            await self.log_admin(f"**QUEUE APPLIED** Сервер online — {'; '.join(summary)}")
 
     async def sync_roles_once(self) -> None:
         fluxer_ids = await self.db.get_active_fluxer_ids()
@@ -878,7 +1030,7 @@ class FluxerWhitelistBot:
             try:
                 await self.process_pending_queue_once()
             except Exception as exc:
-                log.exception("Ошибка в RCON retry loop: %s", exc)
+                log.exception("Error in RCON retry loop: %s", exc)
             await asyncio.sleep(self.cfg.rcon_retry_interval)
 
     async def _role_sync_loop(self) -> None:
@@ -889,7 +1041,7 @@ class FluxerWhitelistBot:
             try:
                 await self.sync_roles_once()
             except Exception as exc:
-                log.exception("Ошибка в role sync loop: %s", exc)
+                log.exception("Error in role sync loop: %s", exc)
 
     # ---------------- Fluxer Gateway WebSocket ----------------
 
@@ -899,7 +1051,7 @@ class FluxerWhitelistBot:
         else:
             status, data = await self.api_request("GET", "/gateway/bot")
             if status != 200 or not isinstance(data, dict) or not data.get("url"):
-                raise RuntimeError(f"Не удалось получить Gateway URL ({status}): {data}")
+                raise RuntimeError(f"Failed to fetch Gateway URL ({status}): {data}")
             base = data["url"]
 
         sep = "&" if "?" in base else "?"
@@ -908,11 +1060,21 @@ class FluxerWhitelistBot:
         return base
 
     async def handle_dispatch(self, event_name: str, data: dict[str, Any]) -> None:
+        self._last_event_name = event_name
+        self._last_event_at = time.time()
+
         if event_name == "READY":
             self._session_id = data.get("session_id")
+            self._gateway_connected = True
+            self._gateway_connected_at = time.time()
             user = data.get("user") or {}
             self.bot_user_id = str(user.get("id", ""))
-            log.info("Подключен к Fluxer Gateway как %s (id=%s)", user.get("username"), self.bot_user_id)
+            log.info("Connected to Fluxer Gateway as %s (id=%s)", user.get("username"), self.bot_user_id)
+
+        elif event_name == "RESUMED":
+            self._gateway_connected = True
+            self._gateway_connected_at = time.time()
+            log.info("Fluxer Gateway session resumed")
 
         elif event_name == "MESSAGE_CREATE":
             await self.handle_message(data)
@@ -945,6 +1107,7 @@ class FluxerWhitelistBot:
     async def run(self) -> None:
         await self.db.init()
         self.http = aiohttp.ClientSession()
+        await self.check_rcon_on_startup()
         self._bg_tasks = [
             asyncio.create_task(self._rcon_retry_loop()),
             asyncio.create_task(self._role_sync_loop()),
@@ -956,7 +1119,7 @@ class FluxerWhitelistBot:
                 hb_task: Optional[asyncio.Task] = None
                 try:
                     ws_url = await self.get_gateway_ws_url()
-                    log.info("Подключение к Gateway: %s", ws_url)
+                    log.info("Connecting to Gateway: %s", ws_url)
                     async with websockets.connect(ws_url, max_size=8 * 1024 * 1024) as ws:
                         backoff = 2
                         async for raw in ws:
@@ -1010,11 +1173,11 @@ class FluxerWhitelistBot:
                                 await ws.send(json.dumps({"op": 1, "d": self._seq}))
 
                             elif op == 7:  # RECONNECT
-                                log.info("Gateway запросил Reconnect (op 7)")
+                                log.info("Gateway requested reconnect (op 7)")
                                 break
 
                             elif op == 9:  # INVALID SESSION
-                                log.warning("Invalid Session (op 9), переподключаемся с новым Identify")
+                                log.warning("Invalid Session (op 9), reconnecting with a new Identify")
                                 self._session_id = None
                                 self._seq = None
                                 break
@@ -1023,10 +1186,12 @@ class FluxerWhitelistBot:
                                 asyncio.create_task(self.handle_dispatch(t, d or {}))
 
                 except Exception as exc:
-                    log.warning("Обрыв Gateway (%s). Повтор через %s сек...", exc, backoff)
+                    self._gateway_connected = False
+                    log.warning("Gateway disconnected (%s). Retrying in %ss...", exc, backoff)
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, 60)
                 finally:
+                    self._gateway_connected = False
                     if hb_task:
                         hb_task.cancel()
         finally:

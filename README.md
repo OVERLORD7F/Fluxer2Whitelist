@@ -32,15 +32,16 @@ Default prefix is `$` (configurable via `BOT_PREFIX` in `.env`).
 | `$wdel <nick \| @user \| user_id>` | Remove a specific nickname or all accounts of a user |
 | `$wlist` | Print the full whitelist table strictly in `ADMIN_CHANNEL_ID` |
 | `$wsync` | Force-sync SQLite with Minecraft (useful after a wipe) and re-check member roles |
+| `$whealth` | Show RCON, Fluxer Gateway/REST, DB, pending queue, and uptime status in `ADMIN_CHANNEL_ID` |
 
 ## Quick Start (Prebuilt Image from GHCR)
 
-On your server (e.g., a Debian Proxmox LXC with Docker):
+The included `docker-compose.yml` pulls the prebuilt image from `ghcr.io/overlord7f/fluxer2whitelist:${IMAGE_TAG:-latest}` (default `latest`; set `IMAGE_TAG=dev` in `.env` to follow the `dev` branch):
 
 ```yaml
 services:
   fluxer-mc-wl:
-    image: ghcr.io/overlord7f/fluxer2whitelist:latest
+    image: ghcr.io/overlord7f/fluxer2whitelist:${IMAGE_TAG:-latest}
     container_name: fluxer-mc-wl
     restart: unless-stopped
     env_file:
@@ -78,7 +79,7 @@ docker compose up -d --build
 ## CI/CD Workflows
 
 - **`.github/workflows/ci.yml`** — runs on pushes and PRs to `dev` and `main`: Python syntax check (`py_compile`), `ruff` lint (`F,E9`), and a test `docker build` (no push).
-- **`.github/workflows/docker-publish.yml`** — runs on pushes/merges to `main` and `v*.*.*` tags: builds and pushes the image to `ghcr.io/overlord7f/fluxer2whitelist`.
+- **`.github/workflows/docker-publish.yml`** — runs on pushes/merges to `main` (`:latest`), `dev` (`:dev`), and `v*.*.*` tags: builds and pushes the image to `ghcr.io/overlord7f/fluxer2whitelist`.
 
 ## Project Structure
 
